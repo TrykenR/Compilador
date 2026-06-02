@@ -221,6 +221,7 @@ class Compilador(tk.Tk):
         self.editor.bind("<ButtonRelease>",  self._on_key)
         self.editor.bind("<Control-Return>", lambda e: self.run())
         self.editor.bind("<Tab>",            self._tab)
+        self.editor.bind("<Return>",         self._enter)
         self.editor.bind("<MouseWheel>",     self._sync_scroll)
         self.editor.bind("<Button-4>",       self._sync_scroll)
         self.editor.bind("<Button-5>",       self._sync_scroll)
@@ -822,6 +823,23 @@ class Compilador(tk.Tk):
         self.editor.insert("insert", "    ")
         return "break"
 
+    def _enter(self, e):
+        """Al presionar Enter, replica la indentación de la línea actual.
+        Si la línea termina en ':', agrega un nivel extra (4 espacios)."""
+        # Obtener contenido de la línea actual hasta el cursor
+        linea_actual = self.editor.get("insert linestart", "insert")
+
+        # Calcular indentación actual (espacios al inicio)
+        espacios = len(linea_actual) - len(linea_actual.lstrip(" "))
+        indent   = " " * espacios
+
+        # Si la línea termina en ':', aumentar un nivel
+        if linea_actual.rstrip().endswith(":"):
+            indent += "    "
+
+        self.editor.insert("insert", "\n" + indent)
+        return "break"
+
     def _update_line_nums(self):
         new_count = int(self.editor.index("end-1c").split(".")[0])
         old_count = self._last_line_count
@@ -913,6 +931,7 @@ for i in range(10):
 
 lista = [1, 2, 3]
 largo = len(lista)
+print(largo)
 """
 
 

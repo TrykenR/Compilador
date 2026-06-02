@@ -1,68 +1,47 @@
-"""analizador.py — Analizador léxico adaptado a Python."""
-
 from typing import Dict, List, Tuple
 
-from tipos_token import Token, PALABRAS_CLAVE, LITERALES_BOOLEANOS, LITERALES_NULOS, BUILTINS
+from tipos_token import Token, PALABRAS_CLAVE, LITERALES_BOOLEANOS, LITERALES_NULOS
 from reglas import PATRON_MAESTRO
 
+# ── Normalización de nombres de grupo a tipos canónicos ──────────────────────
+# OPERADOR_ASIG_SIMPLE y OPERADOR_ASIGNACIÓN ambos → 'OPERADOR_ASIG'
+# OPERADOR_INCREMENTO incluye ahora ** y //  → queda como 'OPERADOR_INCR'
 _NORMALIZAR = {
-    'OPERADOR_ASIGNACIÓN': 'OPERADOR_ASIG',
-    'OPERADOR_RELACIONAL': 'OPERADOR_REL',
-    'OPERADOR_LÓGICO':     'OPERADOR_LOG',
-    'OPERADOR_ARITMÉTICO': 'OPERADOR_ARIT',
-    'OPERADOR_INCREMENTO': 'OPERADOR_INCR',
-    'OPERADOR_BITWISE':    'OPERADOR_BIT',
-    'LITERAL_NUMÉRICO':    'LITERAL_NUM',
+    'OPERADOR_ASIGNACIÓN':  'OPERADOR_ASIG',
+    'OPERADOR_ASIG_SIMPLE': 'OPERADOR_ASIG',   # = simple
+    'OPERADOR_RELACIONAL':  'OPERADOR_REL',
+    'OPERADOR_LÓGICO':      'OPERADOR_LOG',
+    'OPERADOR_ARITMÉTICO':  'OPERADOR_ARIT',
+    'OPERADOR_INCREMENTO':  'OPERADOR_INCR',    # ++, --, **, //
+    'OPERADOR_BITWISE':     'OPERADOR_BIT',
+    'LITERAL_NUMÉRICO':     'LITERAL_NUM',
 }
 
 def _normalizar_tipo(tipo: str) -> str:
     return _NORMALIZAR.get(tipo, tipo)
 
 
-def _contar_saltos(texto: str) -> int:
-    """
-    Cuenta saltos de línea en un bloque de texto (ej: comentario multilinea).
-    Normaliza \r\n y \r antes de contar para evitar doble conteo.
-    """
-    return texto.replace('\r\n', '\n').replace('\r', '\n').count('\n')
-
-
 def _clasificar_identificador(valor: str) -> str:
-    """
-    Dado el texto de un IDENTIFICADOR, devuelve el tipo correcto.
-    Orden de precedencia:
-      1. Literales booleanos  (True, False)
-      2. Literales nulos      (None)
-      3. Palabras clave       (if, def, class, return, …)
-      4. Operadores lógicos   (and, or, not) — ya capturados por regex,
-         pero por si acaso llegan como IDENTIFICADOR
-      5. Builtins             (print, len, range, …)
-      6. IDENTIFICADOR        (cualquier otro nombre)
-    """
+    """Clasifica un identificador en su tipo semántico correcto."""
+    from tipos_token import PALABRAS_CLAVE, LITERALES_BOOLEANOS, LITERALES_NULOS, BUILTINS
+    if valor in PALABRAS_CLAVE:
+        return 'PALABRA_CLAVE'
     if valor in LITERALES_BOOLEANOS:
         return 'LITERAL_BOOLEANO'
     if valor in LITERALES_NULOS:
         return 'LITERAL_NULO'
-    if valor in PALABRAS_CLAVE:
-        return 'PALABRA_CLAVE'
-    if valor in {'and', 'or', 'not'}:
-        return 'OPERADOR_LOG'
     if valor in BUILTINS:
         return 'BUILTIN'
     return 'IDENTIFICADOR'
 
 
-# ── analizar() ────────────────────────────────────────────────────────────────
+def _contar_saltos(texto: str) -> int:
+    return texto.replace('\r\n', '\n').replace('\r', '\n').count('\n')
+
 
 def analizar(
     codigo: str,
 ) -> Tuple[List[Token], Dict[Tuple[str, str], int], List[str]]:
-    """
-    Analiza léxicamente el código y devuelve:
-      tokens_unicos — lista de Token sin duplicados (primera aparición).
-      frecuencias   — {(tipo, valor): cantidad} de cada token en el fuente.
-      errores       — mensajes de error léxico.
-    """
     tokens_unicos: List[Token]                = []
     frecuencias:   Dict[Tuple[str, str], int] = {}
     vistos:        set                         = set()
@@ -80,10 +59,8 @@ def analizar(
             linea += 1
             inicio_linea = match.end()
             continue
-
         if tipo == 'SEPARADOR':
             continue
-
         if tipo in ('COMENTARIO_LINEA', 'COMENTARIO_MULTILINEA'):
             linea += _contar_saltos(valor)
             if '\n' in valor or '\r' in valor:
@@ -113,13 +90,7 @@ def analizar(
     return tokens_unicos, frecuencias, errores
 
 
-# ── analizar_completo() ───────────────────────────────────────────────────────
-
 def analizar_completo(codigo: str) -> Tuple[List[Token], List[str]]:
-    """
-    Igual que analizar() pero devuelve TODOS los tokens en orden, incluidas
-    las repeticiones. El parser sintáctico necesita la secuencia completa.
-    """
     tokens: List[Token] = []
     errores: List[str]  = []
 
@@ -135,10 +106,8 @@ def analizar_completo(codigo: str) -> Tuple[List[Token], List[str]]:
             linea += 1
             inicio_linea = match.end()
             continue
-
         if tipo == 'SEPARADOR':
             continue
-
         if tipo in ('COMENTARIO_LINEA', 'COMENTARIO_MULTILINEA'):
             linea += _contar_saltos(valor)
             if '\n' in valor or '\r' in valor:
