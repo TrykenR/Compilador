@@ -119,7 +119,6 @@ class Compilador(tk.Tk):
         self.minsize(960, 580)
         self._last_line_count = 0
         self._highlight_job   = None
-        self._asm_codigo      = ""   # texto exportable del ensamblador
         self._build_ui()
         self._apply_style()
         self.after(100, self._highlight_now)
@@ -422,6 +421,8 @@ class Compilador(tk.Tk):
         "asm_lbl":  "#bd93f9",
         "asm_dir":  "#6272a4",
         "asm_cmt":  "#6272a4",
+        "asm_ann":  "#44475a",
+        "asm_sep":  "#2a2a3e",
         "err":      "#ff5555",
         "muted":    "#6272a4",
     }
@@ -450,21 +451,6 @@ class Compilador(tk.Tk):
             )
             btn.pack(side="left")
             self._sub_btns[clave] = btn
-
-        # Botón exportar (derecha)
-        self._btn_export = tk.Button(
-            sub_bar, text="⬇  Guardar .asm", font=SANS,
-            bg=SURFACE, fg=MUTED, relief="flat",
-            padx=10, pady=5, cursor="hand2",
-            command=self._exportar_asm
-        )
-        self._btn_export.pack(side="right", padx=4)
-
-        # Etiqueta de estadísticas de optimación
-        self._lbl_reduccion = tk.Label(
-            sub_bar, text="", font=SANS, bg=SURFACE, fg=MUTED
-        )
-        self._lbl_reduccion.pack(side="right", padx=8)
 
         tk.Frame(f, bg=BORDER, height=1).pack(fill="x")
 
@@ -569,26 +555,14 @@ class Compilador(tk.Tk):
             # ── Fase 2: Optimación ────────────────────────────────────────────
             opt     = Optimizador(tac)
             tac_opt = opt.optimizar()
-            stats   = opt.stats
 
             self._render_tac(self._txt_opt, self._nums_opt, tac_opt)
-
-            reduccion = len(tac) - len(tac_opt)
-            pct = (reduccion / len(tac) * 100) if tac else 0
-            self._lbl_reduccion.configure(
-                text=(f"−{reduccion} instr. ({pct:.0f}%)  ·  "
-                      f"{stats.plegado_ctes} plegados  ·  "
-                      f"{stats.prop_copias} prop."),
-                fg="#50fa7b" if reduccion > 0 else MUTED
-            )
 
             # ── Fase 3: Código Objeto ─────────────────────────────────────────
             obj        = GeneradorObjeto(tac_opt)
             lineas_asm = obj.generar()
-            self._asm_codigo = "\n".join(lineas_asm)
 
             self._render_asm(self._txt_asm, self._nums_asm, lineas_asm)
-            self._btn_export.configure(fg="#50fa7b")
 
         except Exception:
             import traceback
@@ -631,67 +605,142 @@ class Compilador(tk.Tk):
 
         txt.configure(state="disabled"); nums.configure(state="disabled")
 
+    # ── Descripciones breves de cada mnemónico ───────────────────────────────
+    _ASM_DESC = {
+        # Transferencia de datos
+        "MOV":    "mover valor",
+        "LOAD":   "cargar desde mem.",
+        "STORE":  "guardar en mem.",
+        "PUSH":   "apilar",
+        "POP":    "desapilar",
+        # Aritmética
+        "ADD":    "sumar",
+        "SUB":    "restar",
+        "MUL":    "multiplicar",
+        "DIV":    "dividir",
+        "IDIV":   "div. entera",
+        "MOD":    "módulo",
+        "POW":    "potencia",
+        "NEG":    "negar",
+        # Bit a bit
+        "AND":    "AND bit a bit",
+        "OR":     "OR bit a bit",
+        "XOR":    "XOR bit a bit",
+        "NOT":    "NOT bit a bit",
+        "SHL":    "desplazar izq.",
+        "SHR":    "desplazar der.",
+        # Lógica
+        "LAND":   "AND lógico",
+        "LOR":    "OR lógico",
+        # Comparación y saltos
+        "CMP":    "comparar",
+        "CMP_EQ": "resultado ==",
+        "CMP_NE": "resultado !=",
+        "CMP_LT": "resultado <",
+        "CMP_LE": "resultado <=",
+        "CMP_GT": "resultado >",
+        "CMP_GE": "resultado >=",
+        "JMP":    "salto incondicional",
+        "JE":     "saltar si igual (==0)",
+        "JNE":    "saltar si distinto (≠0)",
+        # Llamadas a función
+        "CALL":   "llamar función",
+        "RET":    "retornar",
+        # Marco de pila
+        "FP":     "puntero de marco",
+    }
+
     def _render_asm(self, txt, nums, lineas):
-        """Escribe ensamblador con resaltado de sintaxis."""
+        """Escribe ensamblador con resaltado de sintaxis y anotaciones inline."""
         import re
-        REG = re.compile(r'\b(R[0-7]|SP|FP|RET)\b')
+        REG  = re.compile(r'\b(R[0-7]|SP|FP|RET)\b')
+        # Ancho fijo para la columna de código antes del comentario anotado
+        COD_W = 36
 
         txt.configure(state="normal");  nums.configure(state="normal")
         txt.delete("1.0", "end");       nums.delete("1.0", "end")
+
+        # Tags extra para las anotaciones
+        txt.tag_configure("asm_ann",   foreground="#44475a",
+                          font=("Courier New", 10, "italic"))
+        txt.tag_configure("asm_sep",   foreground="#2a2a3e")
+        txt.tag_configure("asm_lnum",  foreground="#44475a",
+                          font=("Courier New", 10))
 
         if not lineas:
             txt.insert("end", "  (sin código objeto generado)\n", "muted")
             txt.configure(state="disabled"); nums.configure(state="disabled")
             return
 
+        # Primera pasada: contar sólo líneas con contenido real para numeración
+        num_real = 0
         for i, linea in enumerate(lineas, 1):
             s = linea.strip()
             nums.insert("end", f"{i:>4}\n")
 
             if not s:
                 txt.insert("end", "\n")
-            elif s.startswith(";"):
-                txt.insert("end", linea + "\n", "asm_cmt")
-            elif s.startswith("."):
+                continue
+
+            if s.startswith(";"):
+                # Comentario original del generador
+                txt.insert("end", "  " + s + "\n", "asm_cmt")
+                continue
+
+            if s.startswith("."):
                 txt.insert("end", linea + "\n", "asm_dir")
-            elif s.endswith(":") and not linea.startswith(" "):
+                continue
+
+            if s.endswith(":") and not linea.startswith(" "):
+                # Etiqueta de función / bloque
                 txt.insert("end", "\n")
-                txt.insert("end", linea + "\n", ("asm_lbl", "bold_tag"))
+                # Nombre de etiqueta más legible
+                nombre = s.rstrip(":")
+                if nombre.startswith("FUNC_"):
+                    nombre_disp = "⬇  función: " + nombre[5:]
+                elif nombre.startswith("FIN_"):
+                    nombre_disp = "⬆  fin bloque: " + nombre[4:]
+                elif nombre.startswith("L"):
+                    nombre_disp = "◆  bloque: " + nombre
+                else:
+                    nombre_disp = "◆  " + nombre
+                txt.insert("end", f"{nombre_disp}:\n", ("asm_lbl", "bold_tag"))
+                continue
+
+            # ── Instrucción normal ────────────────────────────────────────────
+            num_real += 1
+            partes = s.split(None, 1)
+            mnem   = partes[0].upper()
+            ops    = partes[1] if len(partes) > 1 else ""
+            indent = "    "   # indentación fija para instrucciones
+
+            # Construir la parte de código (mnemónico + operandos coloreados)
+            # Calculamos la longitud en texto plano para el padding
+            cod_plain = indent + f"{mnem:<8} " + ops
+
+            txt.insert("end", indent)
+            txt.insert("end", f"{mnem:<8} ", "asm_ins")
+
+            # Operandos: resaltar registros
+            for seg in REG.split(ops):
+                if REG.fullmatch(seg):
+                    txt.insert("end", seg, "asm_reg")
+                else:
+                    txt.insert("end", seg)
+
+            # Padding para alinear la anotación
+            pad = max(1, COD_W - len(cod_plain))
+            txt.insert("end", " " * pad)
+
+            # Separador y anotación
+            desc = self._ASM_DESC.get(mnem, "")
+            if desc:
+                txt.insert("end", "  ; ", "asm_sep")
+                txt.insert("end", desc + "\n", "asm_ann")
             else:
-                partes = s.split(None, 1)
-                indent = " " * (len(linea) - len(linea.lstrip()))
-                txt.insert("end", indent)
-                txt.insert("end", f"{partes[0]:<8}", "asm_ins")
-                if len(partes) > 1:
-                    for seg in REG.split(partes[1]):
-                        if REG.fullmatch(seg):
-                            txt.insert("end", seg, "asm_reg")
-                        else:
-                            txt.insert("end", seg)
                 txt.insert("end", "\n")
 
         txt.configure(state="disabled"); nums.configure(state="disabled")
-
-    def _exportar_asm(self):
-        from tkinter import filedialog, messagebox
-        if not self._asm_codigo:
-            messagebox.showinfo(
-                "Sin código",
-                "Ejecuta el análisis primero (Ctrl+Enter).",
-                parent=self
-            )
-            return
-        ruta = filedialog.asksaveasfilename(
-            defaultextension=".asm",
-            filetypes=[("Ensamblador educativo", "*.asm"),
-                       ("Texto plano", "*.txt"),
-                       ("Todos", "*.*")],
-            title="Guardar código objeto"
-        )
-        if ruta:
-            with open(ruta, "w", encoding="utf-8") as fh:
-                fh.write(self._asm_codigo)
-            messagebox.showinfo("Guardado", f"Guardado en:\n{ruta}", parent=self)
 
     # ── Cambio de pestaña ─────────────────────────────────────────────────────
 
@@ -1199,10 +1248,6 @@ class Compilador(tk.Tk):
             if n:
                 n.configure(state="normal");  n.delete("1.0", "end")
                 n.configure(state="disabled")
-        self._lbl_reduccion.configure(text="")
-        self._btn_export.configure(fg=MUTED)
-        self._asm_codigo = ""
-
         self.lbl_status.configure(text="Listo", fg=MUTED)
         self.lbl_stats.configure(text="")
         for btn in self.tab_btns.values():

@@ -1,23 +1,3 @@
-# =============================================================================
-#  generador_objeto.py
-#  Generación de Código Objeto — Ensamblador Educativo Ficticio
-#
-#  Convierte una lista de InstruccionTAC en código ensamblador simplificado
-#  con arquitectura ficticia basada en registros (R0–R7 + SP/FP).
-#
-#  Formato de salida:
-#      MOV  R1, a       ; cargar variable
-#      ADD  R1, R2      ; operación binaria
-#      MOV  x, R1       ; almacenar resultado
-#      JMP  ETIQUETA    ; salto incondicional
-#      JZ   ETIQUETA    ; salto si cero (falso)
-#      CALL func, n     ; llamada a función con n parámetros
-#      PUSH R1          ; pasar parámetro
-#      RET  R1          ; retornar valor
-#      NEG  R1          ; negación unaria
-#      NOT  R1          ; negación lógica
-# =============================================================================
-
 from __future__ import annotations
 from typing import Dict, List, Optional
 
@@ -91,14 +71,6 @@ class GeneradorObjeto:
         self._reg_map = {}
         self._reg_pool = list(self._REGISTROS)
         self._reg_lru  = []
-
-        self._emit_comentario("Código objeto generado por el compilador educativo")
-        self._emit_comentario("Arquitectura ficticia de registros (R1–R6, SP, FP)")
-        self._emit_blank()
-        self._emit_seccion("data")
-        self._emit_blank()
-        self._emit_seccion("text")
-        self._emit_blank()
 
         for instr in self._tac:
             self._traducir(instr)

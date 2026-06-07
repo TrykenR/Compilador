@@ -1,18 +1,25 @@
-# =============================================================================
-#  generador_intermedio.py
-#  Generación de Código Intermedio — Código de Tres Direcciones (TAC)
-#
-#  Recorre el AST producido por el analizador sintáctico y emite instrucciones
-#  de tres direcciones (Three-Address Code).
-#
-#  Cada instrucción TAC tiene la forma:
-#       resultado = arg1  op  arg2
-#  o formas especiales: LABEL, GOTO, IF_FALSE, CALL, PARAM, RETURN, COPY.
-# =============================================================================
-
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import List, Optional
+
+
+def _es_literal_directo(etq: str) -> bool:
+    """True si la etiqueta es un literal numérico, cadena, booleano o None."""
+    if not etq:
+        return False
+    if etq in ("True", "False", "None"):
+        return True
+    # Cadena entre comillas
+    if (etq.startswith('"') and etq.endswith('"')) or \
+       (etq.startswith("'") and etq.endswith("'")):
+        return True
+    # Número
+    try:
+        float(etq)
+        return True
+    except (ValueError, TypeError):
+        pass
+    return False
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -136,6 +143,23 @@ class GeneradorIntermedio:
     def _emit(self, instr: InstruccionTAC):
         self._codigo.append(instr)
 
+    def _nombre_target(self, nodo) -> Optional[str]:
+        """
+        Extrae el nombre de variable de un nodo target de asignación.
+        El parser genera nodos hoja con etiqueta = nombre de la variable.
+        Ejemplo: Nodo('x') → 'x',  Nodo('id:x') → 'x'
+        """
+        if nodo is None:
+            return None
+        etq = nodo.etiqueta.strip()
+        if etq.startswith("id:"):
+            return etq[3:]
+        # Nodo hoja sin hijos = nombre de variable directamente
+        if not nodo.hijos:
+            return etq if etq else None
+        # Acceso a atributo: obj.attr → no generamos TAC de asignación simple
+        return etq
+
     # ── Visitante principal ───────────────────────────────────────────────────
 
     def _visitar(self, nodo) -> Optional[str]:
@@ -154,28 +178,55 @@ class GeneradorIntermedio:
                 self._visitar(hijo)
             return None
 
+        # ── Nodo "condición" wrapper (generado por _if y _while del parser) ─
+        # Nodo('condición', [expr_real]) → simplemente visitar la expr interna
+        if etq == "condición":
+            if nodo.hijos:
+                return self._visitar(nodo.hijos[0])
+            return None
+
         # ── Declaración de variable (decl ...) ───────────────────────────────
         if etq.startswith("decl "):
-            # "decl nombre = valor" o solo "decl nombre"
-            partes = etq.split(None, 2)   # ["decl", "nombre", "=", ...]
+            partes = etq.split(None, 2)
             nombre = partes[1] if len(partes) > 1 else "?"
             if nodo.hijos:
                 val = self._visitar(nodo.hijos[0])
                 self._emit(InstruccionTAC("COPY", arg1=val, resultado=nombre))
             return None
 
-        # ── Asignación ───────────────────────────────────────────────────────
-        if etq.startswith("asig "):
-            nombre = etq[5:].strip()
-            if nodo.hijos:
-                val = self._visitar(nodo.hijos[0])
-                self._emit(InstruccionTAC("COPY", arg1=val, resultado=nombre))
+        # ── Asignación simple: Nodo('asig =', [target, valor]) ───────────────
+        # El operador es la etiqueta ("asig ="), hijos[0]=target, hijos[1]=valor
+        if etq == "asig =":
+            if len(nodo.hijos) >= 2:
+                target = nodo.hijos[0]
+                valor  = nodo.hijos[1]
+                # Extraer nombre del target (puede ser id suelto o nodo id:xxx)
+                nombre = self._nombre_target(target)
+                val    = self._visitar(valor)
+                if nombre:
+                    self._emit(InstruccionTAC("COPY", arg1=val, resultado=nombre))
+            return None
+
+        # ── Asignación aumentada: Nodo('asig +=', [target, valor]) ──────────
+        if etq.startswith("asig ") and len(etq) > 5:
+            op_str = etq[5:].strip()   # "+=" / "-=" / "*=" / etc.
+            # Quitar el "=" del final para obtener el op aritmético
+            op_base = op_str[:-1] if op_str.endswith("=") else op_str
+            if len(nodo.hijos) >= 2:
+                target = nodo.hijos[0]
+                nombre = self._nombre_target(target)
+                val_der = self._visitar(nodo.hijos[1])
+                if nombre and op_base:
+                    t = self._nuevo_temp()
+                    self._emit(InstruccionTAC(op_base, arg1=nombre, arg2=val_der, resultado=t))
+                    self._emit(InstruccionTAC("COPY", arg1=t, resultado=nombre))
             return None
 
         # ── Expresión binaria ─────────────────────────────────────────────────
         if etq in ("+", "-", "*", "/", "%", "//", "**",
                    "==", "!=", "<", "<=", ">", ">=",
-                   "and", "or", "&", "|", "^", "<<", ">>"):
+                   "and", "or", "&", "|", "^", "<<", ">>",
+                   "is", "is not", "in", "not in"):
             op_tac = etq.upper() if etq in ("and", "or") else etq
             if len(nodo.hijos) >= 2:
                 izq = self._visitar(nodo.hijos[0])
@@ -187,34 +238,46 @@ class GeneradorIntermedio:
             self._emit(InstruccionTAC(op_tac, arg1=izq, arg2=der, resultado=t))
             return t
 
-        # ── Negación / not unario ─────────────────────────────────────────────
-        if etq in ("-u", "not"):
-            op = "NEG" if etq == "-u" else "NOT"
+        # ── Negación unaria ───────────────────────────────────────────────────
+        if etq in ("neg", "-u", "not", "unario not"):
+            op = "NOT" if "not" in etq else "NEG"
             val = self._visitar(nodo.hijos[0]) if nodo.hijos else "?"
             t = self._nuevo_temp()
             self._emit(InstruccionTAC(op, arg1=val, resultado=t))
             return t
 
-        # ── Literales ─────────────────────────────────────────────────────────
+        # ── Literales numéricos, cadenas, booleanos, None ─────────────────────
         if etq.startswith(("num:", "str:", "bool:", "none:")):
             return etq.split(":", 1)[1]
+
+        # Literales directos (como los genera el parser: '42', '"Hola"', 'True')
+        tok_lit = etq.strip('"\'')
+        if _es_literal_directo(etq):
+            return etq
 
         # ── Identificador (hoja) ──────────────────────────────────────────────
         if etq.startswith("id:"):
             return etq[3:]
 
-        # ── Nodos hoja sin prefijo (identificadores sueltos, literales) ───────
-        if not nodo.hijos:
-            return etq if etq else None
+        # ── Identificador suelto (sin prefijo, sin hijos) ─────────────────────
+        if not nodo.hijos and etq and not etq.startswith(("func ", "if", "while",
+                                                           "for", "elif", "else",
+                                                           "return", "llamada",
+                                                           "condición", "bloque",
+                                                           "param ")):
+            # Es un nombre de variable o literal
+            return etq
 
         # ── Definición de función ─────────────────────────────────────────────
         if etq.startswith("func "):
             nombre_func = etq[5:].split("(")[0].strip()
             lbl_func    = f"FUNC_{nombre_func}"
             lbl_fin     = self._nueva_etiqueta(f"FIN_{nombre_func}_")
-
             self._emit(InstruccionTAC("LABEL", etiqueta=lbl_func))
             for hijo in nodo.hijos:
+                # Saltar los nodos param — son declaraciones formales, no código
+                if hijo.etiqueta.startswith("param "):
+                    continue
                 self._visitar(hijo)
             self._emit(InstruccionTAC("LABEL", etiqueta=lbl_fin))
             return None
@@ -226,13 +289,23 @@ class GeneradorIntermedio:
             return None
 
         # ── Llamada a función ─────────────────────────────────────────────────
-        if etq.startswith("llamada "):
-            nombre_func = etq[8:].split("(")[0].strip()
-            # Emitir PARAM para cada argumento
+        # El parser genera: Nodo('nombre(...)', args, linea)
+        # También puede ser Nodo('llamada nombre', args)
+        if etq.endswith("(...)") or etq.startswith("llamada "):
+            if etq.endswith("(...)"):
+                # Quitar los "(..." del final para obtener el nombre
+                nombre_func = etq[:-5].strip()
+                # Si el nombre tiene punto (método), extraer solo el último segmento
+                # Ejemplo: ".print" → "print"
+                if nombre_func.startswith("."):
+                    nombre_func = nombre_func[1:]
+            else:
+                nombre_func = etq[8:].split("(")[0].strip()
+
             args = []
             for hijo in nodo.hijos:
                 v = self._visitar(hijo)
-                if v:
+                if v is not None:
                     args.append(v)
                     self._emit(InstruccionTAC("PARAM", arg1=v))
             t = self._nuevo_temp()
@@ -243,15 +316,15 @@ class GeneradorIntermedio:
             return t
 
         # ── If / elif / else ──────────────────────────────────────────────────
-        if etq.startswith("if") or etq == "condición":
+        if etq == "if":
             return self._visitar_if(nodo)
 
         # ── While ─────────────────────────────────────────────────────────────
-        if etq.startswith("while"):
+        if etq == "while":
             return self._visitar_while(nodo)
 
         # ── For ───────────────────────────────────────────────────────────────
-        if etq.startswith("for"):
+        if etq == "for":
             return self._visitar_for(nodo)
 
         # ── Nodo genérico: visitar hijos y devolver el último valor ───────────
@@ -265,53 +338,77 @@ class GeneradorIntermedio:
     def _visitar_if(self, nodo) -> None:
         """
         Genera TAC para if/elif/else.
-        Estructura esperada de hijos: [condición, bloque_then, bloque_else?]
+
+        El parser genera:
+            Nodo('if', [
+                Nodo('condición', [expr]),   # hijos[0]
+                Nodo('bloque', [...]),        # hijos[1]  → bloque then
+                Nodo('elif', [               # hijos[2..] opcionales
+                    Nodo('condición', [expr]),
+                    Nodo('bloque', [...])
+                ]),
+                Nodo('else', [Nodo('bloque',[...])]),  # ultimo hijo opcional
+            ])
         """
-        lbl_sino  = self._nueva_etiqueta("SINO_")
-        lbl_fin   = self._nueva_etiqueta("FIN_IF_")
+        lbl_fin = self._nueva_etiqueta("FIN_IF_")
 
+        # Separar hijos: condicion+then al inicio, luego elifs, luego else
         hijos = nodo.hijos
+        if not hijos:
+            return None
 
-        # Buscar el hijo "condición" (puede ser el primero o tener etiqueta)
-        idx_cond  = 0
-        idx_then  = 1
-        idx_else  = 2 if len(hijos) > 2 else None
+        # hijos[0] = Nodo('condición', [expr])
+        # hijos[1] = bloque then
+        cond_nodo = hijos[0]
+        cond_val  = self._visitar(cond_nodo)   # maneja el wrapper 'condición'
 
-        # Condición
-        cond_nodo = hijos[idx_cond] if hijos else None
-        cond_val  = self._visitar(cond_nodo) if cond_nodo else "?"
-
+        lbl_sino = self._nueva_etiqueta("SINO_")
         self._emit(InstruccionTAC("IF_FALSE", arg1=cond_val, etiqueta=lbl_sino))
 
-        # Bloque then
-        if idx_then < len(hijos):
-            self._visitar(hijos[idx_then])
+        if len(hijos) > 1:
+            self._visitar(hijos[1])   # bloque then
 
         self._emit(InstruccionTAC("GOTO", etiqueta=lbl_fin))
         self._emit(InstruccionTAC("LABEL", etiqueta=lbl_sino))
 
-        # Bloque else (opcional)
-        if idx_else is not None and idx_else < len(hijos):
-            self._visitar(hijos[idx_else])
+        # Procesar elif y else
+        for hijo in hijos[2:]:
+            h_etq = hijo.etiqueta.strip()
+
+            if h_etq == "elif":
+                # Nodo('elif', [Nodo('condición',[expr]), bloque])
+                lbl_sino_elif = self._nueva_etiqueta("SINO_")
+                cond_elif = self._visitar(hijo.hijos[0]) if hijo.hijos else "?"
+                self._emit(InstruccionTAC("IF_FALSE", arg1=cond_elif, etiqueta=lbl_sino_elif))
+                if len(hijo.hijos) > 1:
+                    self._visitar(hijo.hijos[1])
+                self._emit(InstruccionTAC("GOTO", etiqueta=lbl_fin))
+                self._emit(InstruccionTAC("LABEL", etiqueta=lbl_sino_elif))
+
+            elif h_etq == "else":
+                # Nodo('else', [bloque])
+                if hijo.hijos:
+                    self._visitar(hijo.hijos[0])
 
         self._emit(InstruccionTAC("LABEL", etiqueta=lbl_fin))
         return None
 
     def _visitar_while(self, nodo) -> None:
-        """Genera TAC para while."""
+        """
+        Genera TAC para while.
+        Parser genera: Nodo('while', [Nodo('condición',[expr]), bloque])
+        """
         lbl_inicio = self._nueva_etiqueta("WHILE_INI_")
         lbl_fin    = self._nueva_etiqueta("WHILE_FIN_")
 
         self._emit(InstruccionTAC("LABEL", etiqueta=lbl_inicio))
 
-        hijos = nodo.hijos
-        cond_nodo = hijos[0] if hijos else None
-        cond_val  = self._visitar(cond_nodo) if cond_nodo else "?"
-
+        hijos    = nodo.hijos
+        cond_val = self._visitar(hijos[0]) if hijos else "?"   # 'condición' wrapper
         self._emit(InstruccionTAC("IF_FALSE", arg1=cond_val, etiqueta=lbl_fin))
 
         if len(hijos) > 1:
-            self._visitar(hijos[1])
+            self._visitar(hijos[1])   # bloque cuerpo
 
         self._emit(InstruccionTAC("GOTO", etiqueta=lbl_inicio))
         self._emit(InstruccionTAC("LABEL", etiqueta=lbl_fin))
@@ -320,42 +417,55 @@ class GeneradorIntermedio:
     def _visitar_for(self, nodo) -> None:
         """
         Genera TAC para for.
-        Intenta manejar 'for var in range(...)' y 'for var in iterable'.
+        Parser genera: Nodo('for', [
+            Nodo('init', [var]),
+            Nodo('iterable', [expr]),
+            bloque,
+        ])
+        Solo manejamos for-range de forma simplificada.
         """
         lbl_inicio = self._nueva_etiqueta("FOR_INI_")
         lbl_fin    = self._nueva_etiqueta("FOR_FIN_")
 
-        # Emitir bloque de inicialización si existe (hijo "init")
         hijos = nodo.hijos
-        for hijo in hijos:
-            if hijo.etiqueta == "init":
-                self._visitar(hijo)
-                break
+
+        # Extraer variable de iteración e iterable
+        init_nodo     = next((h for h in hijos if h.etiqueta == "init"),     None)
+        iter_nodo     = next((h for h in hijos if h.etiqueta == "iterable"), None)
+        bloque_nodo   = next((h for h in hijos if h.etiqueta == "bloque"),   None)
+
+        var_nombre = None
+        if init_nodo and init_nodo.hijos:
+            var_nombre = self._nombre_target(init_nodo.hijos[0])
+
+        # Evaluar el iterable (ej. range(10))
+        iter_val = None
+        if iter_nodo and iter_nodo.hijos:
+            iter_val = self._visitar(iter_nodo.hijos[0])
+
+        # Inicializar contador si tenemos variable
+        if var_nombre:
+            self._emit(InstruccionTAC("COPY", arg1="0", resultado=var_nombre))
 
         self._emit(InstruccionTAC("LABEL", etiqueta=lbl_inicio))
 
-        # Condición (hijo "cond")
-        cond_val = None
-        for hijo in hijos:
-            if hijo.etiqueta == "cond":
-                cond_val = self._visitar(hijo)
-                break
+        # Condición: var < iter_val (simplificación para range)
+        if var_nombre and iter_val:
+            t_cond = self._nuevo_temp()
+            self._emit(InstruccionTAC("<", arg1=var_nombre, arg2=iter_val, resultado=t_cond))
+            self._emit(InstruccionTAC("IF_FALSE", arg1=t_cond, etiqueta=lbl_fin))
 
-        if cond_val:
-            self._emit(InstruccionTAC("IF_FALSE", arg1=cond_val, etiqueta=lbl_fin))
+        # Cuerpo
+        if bloque_nodo:
+            self._visitar(bloque_nodo)
 
-        # Cuerpo del for
-        for hijo in hijos:
-            if hijo.etiqueta == "bloque":
-                self._visitar(hijo)
-                break
-
-        # Incremento (hijo "inc")
-        for hijo in hijos:
-            if hijo.etiqueta == "inc":
-                self._visitar(hijo)
-                break
+        # Incremento
+        if var_nombre:
+            t_inc = self._nuevo_temp()
+            self._emit(InstruccionTAC("+", arg1=var_nombre, arg2="1", resultado=t_inc))
+            self._emit(InstruccionTAC("COPY", arg1=t_inc, resultado=var_nombre))
 
         self._emit(InstruccionTAC("GOTO", etiqueta=lbl_inicio))
         self._emit(InstruccionTAC("LABEL", etiqueta=lbl_fin))
         return None
+    
