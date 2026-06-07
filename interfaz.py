@@ -9,6 +9,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from analizador import analizar, analizar_completo
 from sintactico import analizar_sintactico, Nodo
 from semantico import analizar_semantico
+from generador_intermedio import GeneradorIntermedio
+from optimador            import Optimizador
+from generador_objeto     import GeneradorObjeto
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -110,12 +113,13 @@ class Compilador(tk.Tk):
 
     def __init__(self):
         super().__init__()
-        self.title("Compilador — Léxico · Sintáctico · Semántico")
+        self.title("Compilador — Léxico · Sintáctico · Semántico · Código")
         self.configure(bg=BG_UI)
         self.geometry("1280x720")
         self.minsize(960, 580)
         self._last_line_count = 0
         self._highlight_job   = None
+        self._asm_codigo      = ""   # texto exportable del ensamblador
         self._build_ui()
         self._apply_style()
         self.after(100, self._highlight_now)
@@ -130,8 +134,8 @@ class Compilador(tk.Tk):
 
         tk.Label(top, text="COMPILADOR", font=("Helvetica", 14, "bold"),
                  bg=BG_UI, fg="#1a1a2e").pack(side="left")
-        tk.Label(top, text="  Léxico · Sintáctico · Semántico", font=("Helvetica", 10),
-                 bg=BG_UI, fg=MUTED).pack(side="left")
+        tk.Label(top, text="  Léxico · Sintáctico · Semántico · Código",
+                 font=("Helvetica", 10), bg=BG_UI, fg=MUTED).pack(side="left")
 
         self.btn_run = tk.Button(
             top, text="▶  Analizar  (Ctrl+Enter)",
@@ -248,6 +252,7 @@ class Compilador(tk.Tk):
             ("arbol",     "Árbol Sint."),
             ("semantico", "Semántico"),
             ("errores",   "Errores"),
+            ("codigo",    "Código"),
         ]
 
         for nombre, label in pestanas:
@@ -269,6 +274,7 @@ class Compilador(tk.Tk):
         self._build_tab_arbol()
         self._build_tab_semantico()
         self._build_tab_errores()
+        self._build_tab_codigo()
 
         self._show_tab("stats")
 
@@ -399,6 +405,293 @@ class Compilador(tk.Tk):
         self.err_text.tag_configure("ok",   foreground=MUTED,
                                     font=("Courier New", 10))
         self.err_text.tag_configure("head", font=("Courier New", 10, "bold"))
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  PESTAÑA CÓDIGO — TAC · Optimado · Ensamblador
+    # ══════════════════════════════════════════════════════════════════════════
+
+    # Paleta interna de colores para las vistas de código
+    _COD_COLS = {
+        "label":    "#bd93f9",
+        "goto":     "#ff79c6",
+        "op":       "#8be9fd",
+        "call":     "#50fa7b",
+        "copy":     "#f8f8f2",
+        "asm_ins":  "#8be9fd",
+        "asm_reg":  "#ff79c6",
+        "asm_lbl":  "#bd93f9",
+        "asm_dir":  "#6272a4",
+        "asm_cmt":  "#6272a4",
+        "err":      "#ff5555",
+        "muted":    "#6272a4",
+    }
+
+    def _build_tab_codigo(self):
+        """Pestaña Código con sub-barra: ① TAC  ② Optimado  ③ Ensamblador."""
+        f = tk.Frame(self.tab_frame, bg=BG_UI)
+        self.tab_frames["codigo"] = f
+
+        # ── Sub-barra de navegación interna ───────────────────────────────────
+        sub_bar = tk.Frame(f, bg=SURFACE)
+        sub_bar.pack(fill="x")
+
+        self._sub_vista  = tk.StringVar(value="tac")
+        self._sub_frames = {}
+        self._sub_btns   = {}
+
+        for clave, etiqueta in [("tac", "① TAC"),
+                                 ("opt", "② Optimado"),
+                                 ("asm", "③ Ensamblador")]:
+            btn = tk.Button(
+                sub_bar, text=etiqueta, font=SANS,
+                bg=SURFACE, fg=MUTED, relief="flat",
+                padx=12, pady=5, cursor="hand2",
+                command=lambda c=clave: self._show_sub(c)
+            )
+            btn.pack(side="left")
+            self._sub_btns[clave] = btn
+
+        # Botón exportar (derecha)
+        self._btn_export = tk.Button(
+            sub_bar, text="⬇  Guardar .asm", font=SANS,
+            bg=SURFACE, fg=MUTED, relief="flat",
+            padx=10, pady=5, cursor="hand2",
+            command=self._exportar_asm
+        )
+        self._btn_export.pack(side="right", padx=4)
+
+        # Etiqueta de estadísticas de optimación
+        self._lbl_reduccion = tk.Label(
+            sub_bar, text="", font=SANS, bg=SURFACE, fg=MUTED
+        )
+        self._lbl_reduccion.pack(side="right", padx=8)
+
+        tk.Frame(f, bg=BORDER, height=1).pack(fill="x")
+
+        # ── Contenedor de sub-pestañas ─────────────────────────────────────────
+        self._sub_container = tk.Frame(f, bg="#1e1e2e")
+        self._sub_container.pack(fill="both", expand=True)
+
+        for clave in ("tac", "opt", "asm"):
+            sv = tk.Frame(self._sub_container, bg="#1e1e2e")
+            self._sub_frames[clave] = sv
+            self._build_code_view(sv, clave)
+
+        self._show_sub("tac")
+
+    def _build_code_view(self, parent: tk.Frame, clave: str):
+        """Área de código oscura con números de línea y scroll sincronizado."""
+        wrap = tk.Frame(parent, bg="#1e1e2e")
+        wrap.pack(fill="both", expand=True)
+
+        vsb = tk.Scrollbar(wrap, orient="vertical")
+        vsb.pack(side="right", fill="y")
+        hsb = tk.Scrollbar(wrap, orient="horizontal")
+        hsb.pack(side="bottom", fill="x")
+
+        nums = tk.Text(
+            wrap, width=5, bg="#13131f", fg="#44475a",
+            font=MONO_SM, state="disabled", relief="flat",
+            padx=4, takefocus=False, cursor="arrow"
+        )
+        nums.pack(side="left", fill="y")
+        tk.Frame(wrap, bg="#44475a", width=1).pack(side="left", fill="y")
+
+        txt = tk.Text(
+            wrap, wrap="none", bg="#1e1e2e", fg="#f8f8f2",
+            font=MONO_SM, relief="flat", padx=10, pady=6,
+            state="disabled", cursor="arrow",
+            xscrollcommand=hsb.set,
+            selectbackground="#44475a",
+            selectforeground="#f8f8f2",
+        )
+        txt.pack(fill="both", expand=True)
+
+        def _scroll_v(*args):
+            txt.yview(*args)
+            nums.yview(*args)
+
+        def _on_txt_scroll(*args):
+            vsb.set(*args)
+            nums.yview_moveto(args[0])
+
+        vsb.config(command=_scroll_v)
+        hsb.config(command=txt.xview)
+        txt.config(yscrollcommand=_on_txt_scroll)
+
+        for tag, color in self._COD_COLS.items():
+            txt.tag_configure(tag, foreground=color)
+        txt.tag_configure("bold_tag", font=("Courier New", 10, "bold"))
+
+        setattr(self, f"_txt_{clave}",  txt)
+        setattr(self, f"_nums_{clave}", nums)
+
+    def _show_sub(self, clave: str):
+        """Muestra la sub-pestaña indicada dentro de la pestaña Código."""
+        for sv in self._sub_frames.values():
+            sv.pack_forget()
+        self._sub_frames[clave].pack(fill="both", expand=True)
+
+        for c, btn in self._sub_btns.items():
+            if c == clave:
+                btn.configure(bg=BG_UI, fg="#1a1a2e",
+                               font=SANS_B, relief="groove")
+            else:
+                btn.configure(bg=SURFACE, fg=MUTED,
+                               font=SANS, relief="flat")
+
+    # ── Lógica de generación de las tres fases ────────────────────────────────
+
+    def _fill_codigo(self, fuente: str):
+        """Ejecuta TAC → Optimación → Ensamblador y rellena las tres sub-vistas."""
+        import re
+
+        def _error(msg: str):
+            for clave in ("tac", "opt", "asm"):
+                t = getattr(self, f"_txt_{clave}")
+                n = getattr(self, f"_nums_{clave}")
+                t.configure(state="normal");  t.delete("1.0", "end")
+                n.configure(state="normal");  n.delete("1.0", "end")
+                t.insert("end", f"⚠  {msg}\n", "err")
+                t.configure(state="disabled"); n.configure(state="disabled")
+
+        try:
+            # ── Fase 1: Código Intermedio (TAC) ──────────────────────────────
+            gen = GeneradorIntermedio()
+            try:
+                tac = gen.generar(fuente)
+            except Exception as e:
+                _error(f"Error en generación intermedia: {e}")
+                return
+
+            self._render_tac(self._txt_tac, self._nums_tac, tac)
+
+            # ── Fase 2: Optimación ────────────────────────────────────────────
+            opt     = Optimizador(tac)
+            tac_opt = opt.optimizar()
+            stats   = opt.stats
+
+            self._render_tac(self._txt_opt, self._nums_opt, tac_opt)
+
+            reduccion = len(tac) - len(tac_opt)
+            pct = (reduccion / len(tac) * 100) if tac else 0
+            self._lbl_reduccion.configure(
+                text=(f"−{reduccion} instr. ({pct:.0f}%)  ·  "
+                      f"{stats.plegado_ctes} plegados  ·  "
+                      f"{stats.prop_copias} prop."),
+                fg="#50fa7b" if reduccion > 0 else MUTED
+            )
+
+            # ── Fase 3: Código Objeto ─────────────────────────────────────────
+            obj        = GeneradorObjeto(tac_opt)
+            lineas_asm = obj.generar()
+            self._asm_codigo = "\n".join(lineas_asm)
+
+            self._render_asm(self._txt_asm, self._nums_asm, lineas_asm)
+            self._btn_export.configure(fg="#50fa7b")
+
+        except Exception:
+            import traceback
+            _error(traceback.format_exc())
+
+    def _render_tac(self, txt, nums, instrucciones):
+        """Escribe instrucciones TAC con resaltado de sintaxis."""
+        txt.configure(state="normal");  nums.configure(state="normal")
+        txt.delete("1.0", "end");       nums.delete("1.0", "end")
+
+        if not instrucciones:
+            txt.insert("end", "  (sin instrucciones generadas)\n", "muted")
+            txt.configure(state="disabled"); nums.configure(state="disabled")
+            return
+
+        for i, instr in enumerate(instrucciones, 1):
+            linea = str(instr)
+            nums.insert("end", f"{i:>4}\n")
+
+            if instr.op == "LABEL":
+                etq = instr.etiqueta or ""
+                if "FUNC_" in etq:
+                    txt.insert("end", "\n", None)
+                    txt.insert("end", linea + "\n", ("label", "bold_tag"))
+                else:
+                    txt.insert("end", linea + "\n", "label")
+            elif instr.op in ("GOTO", "IF_FALSE", "IF_TRUE"):
+                txt.insert("end", linea + "\n", "goto")
+            elif instr.op in ("CALL", "PARAM", "RETURN"):
+                txt.insert("end", linea + "\n", "call")
+            elif instr.op == "COPY":
+                txt.insert("end", linea + "\n", "copy")
+            elif instr.op in ("+", "-", "*", "/", "%", "//", "**",
+                               "&", "|", "^", "<<", ">>",
+                               "==", "!=", "<", "<=", ">", ">=",
+                               "NEG", "NOT", "AND", "OR"):
+                txt.insert("end", linea + "\n", "op")
+            else:
+                txt.insert("end", linea + "\n")
+
+        txt.configure(state="disabled"); nums.configure(state="disabled")
+
+    def _render_asm(self, txt, nums, lineas):
+        """Escribe ensamblador con resaltado de sintaxis."""
+        import re
+        REG = re.compile(r'\b(R[0-7]|SP|FP|RET)\b')
+
+        txt.configure(state="normal");  nums.configure(state="normal")
+        txt.delete("1.0", "end");       nums.delete("1.0", "end")
+
+        if not lineas:
+            txt.insert("end", "  (sin código objeto generado)\n", "muted")
+            txt.configure(state="disabled"); nums.configure(state="disabled")
+            return
+
+        for i, linea in enumerate(lineas, 1):
+            s = linea.strip()
+            nums.insert("end", f"{i:>4}\n")
+
+            if not s:
+                txt.insert("end", "\n")
+            elif s.startswith(";"):
+                txt.insert("end", linea + "\n", "asm_cmt")
+            elif s.startswith("."):
+                txt.insert("end", linea + "\n", "asm_dir")
+            elif s.endswith(":") and not linea.startswith(" "):
+                txt.insert("end", "\n")
+                txt.insert("end", linea + "\n", ("asm_lbl", "bold_tag"))
+            else:
+                partes = s.split(None, 1)
+                indent = " " * (len(linea) - len(linea.lstrip()))
+                txt.insert("end", indent)
+                txt.insert("end", f"{partes[0]:<8}", "asm_ins")
+                if len(partes) > 1:
+                    for seg in REG.split(partes[1]):
+                        if REG.fullmatch(seg):
+                            txt.insert("end", seg, "asm_reg")
+                        else:
+                            txt.insert("end", seg)
+                txt.insert("end", "\n")
+
+        txt.configure(state="disabled"); nums.configure(state="disabled")
+
+    def _exportar_asm(self):
+        from tkinter import filedialog, messagebox
+        if not self._asm_codigo:
+            messagebox.showinfo(
+                "Sin código",
+                "Ejecuta el análisis primero (Ctrl+Enter).",
+                parent=self
+            )
+            return
+        ruta = filedialog.asksaveasfilename(
+            defaultextension=".asm",
+            filetypes=[("Ensamblador educativo", "*.asm"),
+                       ("Texto plano", "*.txt"),
+                       ("Todos", "*.*")],
+            title="Guardar código objeto"
+        )
+        if ruta:
+            with open(ruta, "w", encoding="utf-8") as fh:
+                fh.write(self._asm_codigo)
+            messagebox.showinfo("Guardado", f"Guardado en:\n{ruta}", parent=self)
 
     # ── Cambio de pestaña ─────────────────────────────────────────────────────
 
@@ -533,6 +826,7 @@ class Compilador(tk.Tk):
             self._fill_arbol(arbol, sin_errors)
             self._fill_semantico(tabla, sem_warns, sem_errors)
             self._fill_errores(lex_errors, sin_errors, sem_errors)
+            self._fill_codigo(codigo)
 
             total_ap = sum(frecuencias.values())
             if all_errors:
@@ -555,6 +849,7 @@ class Compilador(tk.Tk):
             self.tab_btns["semantico"].configure(
                 fg="#cc0000" if sem_errors else
                    "#996600" if sem_warns else MUTED)
+            self.tab_btns["codigo"].configure(fg="#50fa7b")
 
         except Exception as exc:
             import traceback
@@ -893,6 +1188,20 @@ class Compilador(tk.Tk):
         self.err_text.configure(state="normal")
         self.err_text.delete("1.0", "end")
         self.err_text.configure(state="disabled")
+
+        # Limpiar las tres sub-vistas de código
+        for clave in ("tac", "opt", "asm"):
+            t = getattr(self, f"_txt_{clave}", None)
+            n = getattr(self, f"_nums_{clave}", None)
+            if t:
+                t.configure(state="normal");  t.delete("1.0", "end")
+                t.configure(state="disabled")
+            if n:
+                n.configure(state="normal");  n.delete("1.0", "end")
+                n.configure(state="disabled")
+        self._lbl_reduccion.configure(text="")
+        self._btn_export.configure(fg=MUTED)
+        self._asm_codigo = ""
 
         self.lbl_status.configure(text="Listo", fg=MUTED)
         self.lbl_stats.configure(text="")
