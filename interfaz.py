@@ -247,11 +247,12 @@ class Compilador(tk.Tk):
         self.current_tab = tk.StringVar(value="stats")
 
         pestanas = [
-            ("stats",     "Estadísticas"),
-            ("arbol",     "Árbol Sint."),
-            ("semantico", "Semántico"),
-            ("errores",   "Errores"),
-            ("codigo",    "Código"),
+            ("stats",      "Estadísticas"),
+            ("arbol",      "Árbol Sint."),
+            ("semantico",  "Semántico"),
+            ("errores",    "Errores"),
+            ("codigo",     "Código"),
+            ("resultado",  "Resultado"),
         ]
 
         for nombre, label in pestanas:
@@ -274,6 +275,7 @@ class Compilador(tk.Tk):
         self._build_tab_semantico()
         self._build_tab_errores()
         self._build_tab_codigo()
+        self._build_tab_resultado()
 
         self._show_tab("stats")
 
@@ -404,6 +406,174 @@ class Compilador(tk.Tk):
         self.err_text.tag_configure("ok",   foreground=MUTED,
                                     font=("Courier New", 10))
         self.err_text.tag_configure("head", font=("Courier New", 10, "bold"))
+
+    # ══════════════════════════════════════════════════════════════════════════
+    #  PESTAÑA RESULTADO — Ejecución del código fuente
+    # ══════════════════════════════════════════════════════════════════════════
+
+    def _build_tab_resultado(self):
+        """
+        Pestaña que ejecuta el código fuente con subprocess y muestra
+        stdout, stderr y el código de retorno, todo en un terminal simulado.
+        """
+        f = tk.Frame(self.tab_frame, bg=BG_UI)
+        self.tab_frames["resultado"] = f
+
+        # ── Barra superior con botón Ejecutar ─────────────────────────────────
+        bar = tk.Frame(f, bg=SURFACE)
+        bar.pack(fill="x")
+
+        tk.Label(bar, text="RESULTADO DE EJECUCIÓN",
+                 font=("Courier New", 9, "bold"),
+                 bg=SURFACE, fg=MUTED, padx=8, pady=5).pack(side="left")
+
+        self._btn_ejecutar = tk.Button(
+            bar, text="▶  Ejecutar código", font=SANS_B,
+            bg=ACCENT, fg=BTN_FG, relief="flat",
+            padx=10, pady=3, cursor="hand2",
+            command=self._ejecutar_codigo
+        )
+        self._btn_ejecutar.pack(side="right", padx=8, pady=4)
+
+        self._lbl_exit = tk.Label(
+            bar, text="", font=MONO_SM, bg=SURFACE, fg=MUTED
+        )
+        self._lbl_exit.pack(side="right", padx=4)
+
+        tk.Frame(f, bg=BORDER, height=1).pack(fill="x")
+
+        # ── Terminal simulado (fondo negro, texto blanco/verde) ───────────────
+        term_wrap = tk.Frame(f, bg="#0d0d0d")
+        term_wrap.pack(fill="both", expand=True)
+
+        vsb = tk.Scrollbar(term_wrap, orient="vertical")
+        vsb.pack(side="right", fill="y")
+        hsb = tk.Scrollbar(term_wrap, orient="horizontal")
+        hsb.pack(side="bottom", fill="x")
+
+        self._txt_resultado = tk.Text(
+            term_wrap,
+            wrap="none",
+            bg="#0d0d0d", fg="#e0e0e0",
+            font=("Courier New", 11),
+            relief="flat", padx=14, pady=10,
+            state="disabled", cursor="arrow",
+            yscrollcommand=vsb.set,
+            xscrollcommand=hsb.set,
+            selectbackground="#44475a",
+            selectforeground="#f8f8f2",
+        )
+        self._txt_resultado.pack(fill="both", expand=True)
+        vsb.config(command=self._txt_resultado.yview)
+        hsb.config(command=self._txt_resultado.xview)
+
+        # Tags de color dentro del terminal
+        self._txt_resultado.tag_configure(
+            "stdout", foreground="#e0e0e0", font=("Courier New", 11))
+        self._txt_resultado.tag_configure(
+            "stderr", foreground="#ff5555", font=("Courier New", 11))
+        self._txt_resultado.tag_configure(
+            "ok_exit",  foreground="#50fa7b",
+            font=("Courier New", 10, "bold"))
+        self._txt_resultado.tag_configure(
+            "err_exit", foreground="#ff5555",
+            font=("Courier New", 10, "bold"))
+        self._txt_resultado.tag_configure(
+            "info", foreground="#6272a4",
+            font=("Courier New", 10, "italic"))
+        self._txt_resultado.tag_configure(
+            "prompt", foreground="#bd93f9",
+            font=("Courier New", 11, "bold"))
+
+    def _ejecutar_codigo(self):
+        """
+        Guarda el código fuente en un archivo temporal y lo ejecuta con el
+        intérprete de Python actual. Muestra stdout y stderr en el terminal.
+        """
+        import subprocess, tempfile, os, sys
+
+        codigo = self.editor.get("1.0", "end-1c").strip()
+        if not codigo:
+            return
+
+        # Asegurarse de que la pestaña Resultado sea visible
+        self._show_tab("resultado")
+
+        txt = self._txt_resultado
+        txt.configure(state="normal")
+        txt.delete("1.0", "end")
+
+        # Cabecera tipo terminal
+        txt.insert("end", "─" * 60 + "\n", "info")
+        txt.insert("end", "  ▶  Ejecutando código fuente…\n", "prompt")
+        txt.insert("end", "─" * 60 + "\n", "info")
+        txt.update_idletasks()
+
+        # Escribir en archivo temporal
+        tmp = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".py",
+            encoding="utf-8", delete=False
+        )
+        try:
+            tmp.write(codigo)
+            tmp.close()
+
+            resultado = subprocess.run(
+                [sys.executable, tmp.name],
+                capture_output=True,
+                text=True,
+                timeout=10,          # límite de 10 segundos
+                encoding="utf-8",
+            )
+
+            # Mostrar stdout
+            if resultado.stdout:
+                txt.insert("end", resultado.stdout, "stdout")
+                if not resultado.stdout.endswith("\n"):
+                    txt.insert("end", "\n")
+            else:
+                txt.insert("end", "  (sin salida estándar)\n", "info")
+
+            # Mostrar stderr
+            if resultado.stderr:
+                txt.insert("end", "\n── Errores / advertencias ──\n", "info")
+                txt.insert("end", resultado.stderr, "stderr")
+
+            # Código de salida
+            txt.insert("end", "\n" + "─" * 60 + "\n", "info")
+            if resultado.returncode == 0:
+                txt.insert("end",
+                    f"  ✓  Proceso terminado con código 0 (éxito)\n",
+                    "ok_exit")
+                self._lbl_exit.configure(text="✓ exit 0", fg="#50fa7b")
+                self.tab_btns["resultado"].configure(fg="#50fa7b")
+            else:
+                txt.insert("end",
+                    f"  ✗  Proceso terminado con código {resultado.returncode}\n",
+                    "err_exit")
+                self._lbl_exit.configure(
+                    text=f"✗ exit {resultado.returncode}", fg="#ff5555")
+                self.tab_btns["resultado"].configure(fg="#ff5555")
+
+        except subprocess.TimeoutExpired:
+            txt.insert("end", "\n⚠  Tiempo límite excedido (10 s). "
+                       "El programa fue detenido.\n", "stderr")
+            self._lbl_exit.configure(text="⚠ timeout", fg="#ffb86c")
+            self.tab_btns["resultado"].configure(fg="#ffb86c")
+
+        except Exception as e:
+            txt.insert("end", f"\n⚠  Error al ejecutar: {e}\n", "stderr")
+            self._lbl_exit.configure(text="⚠ error", fg="#ff5555")
+
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+            txt.configure(state="disabled")
+            txt.see("end")
+
+    # ── Construcción de pestañas ──────────────────────────────────────────────
 
     # ══════════════════════════════════════════════════════════════════════════
     #  PESTAÑA CÓDIGO — TAC · Optimado · Ensamblador
@@ -876,6 +1046,7 @@ class Compilador(tk.Tk):
             self._fill_semantico(tabla, sem_warns, sem_errors)
             self._fill_errores(lex_errors, sin_errors, sem_errors)
             self._fill_codigo(codigo)
+            self._ejecutar_codigo_silencioso(codigo)
 
             total_ap = sum(frecuencias.values())
             if all_errors:
@@ -1209,6 +1380,79 @@ class Compilador(tk.Tk):
     def _sync_scroll(self, _=None):
         self.line_nums.yview_moveto(self.editor.yview()[0])
 
+    def _ejecutar_codigo_silencioso(self, codigo: str):
+        """
+        Ejecuta el código en segundo plano al pulsar Analizar.
+        No cambia la pestaña activa; solo actualiza el contenido y
+        el color del botón de la pestaña Resultado.
+        """
+        import subprocess, tempfile, os, sys
+
+        txt = self._txt_resultado
+        txt.configure(state="normal")
+        txt.delete("1.0", "end")
+
+        txt.insert("end", "─" * 60 + "\n", "info")
+        txt.insert("end", "  ▶  Ejecución automática al analizar\n", "prompt")
+        txt.insert("end", "─" * 60 + "\n", "info")
+
+        tmp = tempfile.NamedTemporaryFile(
+            mode="w", suffix=".py",
+            encoding="utf-8", delete=False
+        )
+        try:
+            tmp.write(codigo)
+            tmp.close()
+
+            resultado = subprocess.run(
+                [sys.executable, tmp.name],
+                capture_output=True, text=True,
+                timeout=10, encoding="utf-8",
+            )
+
+            if resultado.stdout:
+                txt.insert("end", resultado.stdout, "stdout")
+                if not resultado.stdout.endswith("\n"):
+                    txt.insert("end", "\n")
+            else:
+                txt.insert("end", "  (sin salida estándar)\n", "info")
+
+            if resultado.stderr:
+                txt.insert("end", "\n── Errores / advertencias ──\n", "info")
+                txt.insert("end", resultado.stderr, "stderr")
+
+            txt.insert("end", "\n" + "─" * 60 + "\n", "info")
+            if resultado.returncode == 0:
+                txt.insert("end",
+                    "  ✓  Proceso terminado con código 0 (éxito)\n", "ok_exit")
+                self._lbl_exit.configure(text="✓ exit 0", fg="#50fa7b")
+                self.tab_btns["resultado"].configure(fg="#50fa7b")
+            else:
+                txt.insert("end",
+                    f"  ✗  Proceso terminado con código {resultado.returncode}\n",
+                    "err_exit")
+                self._lbl_exit.configure(
+                    text=f"✗ exit {resultado.returncode}", fg="#ff5555")
+                self.tab_btns["resultado"].configure(fg="#ff5555")
+
+        except subprocess.TimeoutExpired:
+            txt.insert("end",
+                "\n⚠  Tiempo límite excedido (10 s). "
+                "El programa fue detenido.\n", "stderr")
+            self._lbl_exit.configure(text="⚠ timeout", fg="#ffb86c")
+            self.tab_btns["resultado"].configure(fg="#ffb86c")
+
+        except Exception as e:
+            txt.insert("end", f"\n⚠  Error al ejecutar: {e}\n", "stderr")
+            self._lbl_exit.configure(text="⚠ error", fg="#ff5555")
+
+        finally:
+            try:
+                os.unlink(tmp.name)
+            except OSError:
+                pass
+            txt.configure(state="disabled")
+
     def limpiar(self):
         self.editor.delete("1.0", "end")
         self._last_line_count = 0
@@ -1248,6 +1492,13 @@ class Compilador(tk.Tk):
             if n:
                 n.configure(state="normal");  n.delete("1.0", "end")
                 n.configure(state="disabled")
+
+        # Limpiar terminal de resultado
+        self._txt_resultado.configure(state="normal")
+        self._txt_resultado.delete("1.0", "end")
+        self._txt_resultado.configure(state="disabled")
+        self._lbl_exit.configure(text="")
+
         self.lbl_status.configure(text="Listo", fg=MUTED)
         self.lbl_stats.configure(text="")
         for btn in self.tab_btns.values():
