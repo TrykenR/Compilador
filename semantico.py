@@ -1,22 +1,3 @@
-"""
-semantico.py — Analizador semántico para Python.
-
-Detecta:
-  ✓ Variables usadas sin declarar
-  ✓ Redeclaración en el mismo ámbito
-  ✓ Variables declaradas pero nunca usadas
-  ✓ return / break / continue fuera de contexto
-  ✓ Llamadas a funciones no declaradas
-  ✓ import registra los nombres importados
-  ✓ Parámetros de función registrados en su ámbito
-  ✓ class registra el nombre y crea ámbito propio
-  ✓ try/except registra la variable de excepción (as e)
-  ✓ with/as registra el alias
-  ✓ Inferencia básica de tipos desde literales y anotaciones
-  ✓ Advertencia por variables no usadas
-  ✓ Advertencia por redefinición de builtin
-"""
-
 from typing import List, Dict, Tuple, Optional
 from sintactico import Nodo
 
@@ -172,8 +153,9 @@ def _inferir_tipo_operacion(op: str, tipos: list) -> str:
         # str + str → str  (concatenación)
         if op == '+' and t0 == 'str' and t1 == 'str':
             return 'str'
-        if op == '+' and (t0 == 'str' or t1 == 'str'):
-            return 'str'  # str + algo → str si uno es str
+        # str + no_str o no_str + str → error de tipos (no propagar str)
+        if op == '+' and (t0 == 'str') != (t1 == 'str') and '?' not in (t0, t1):
+            return '?'   # inválido, la validación lo reportará
         # list + list → list
         if op == '+' and t0 == 'list' and t1 == 'list':
             return 'list'
@@ -276,6 +258,71 @@ _TIPO_RETORNO_BUILTIN: dict = {
 }
 
 
+# ══════════════════════════════════════════════════════════════════════════════
+#  TABLAS DE COMPATIBILIDAD DE TIPOS
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Tipos numéricos
+_NUMERICOS = {'int', 'float', 'complex'}
+
+# Operaciones aritméticas: función que decide si el par (t1, t2) es válido
+_COMPAT_ARIT: dict = {
+    '+':  lambda t1, t2: (
+        (t1 in _NUMERICOS and t2 in _NUMERICOS) or
+        (t1 == 'str'  and t2 == 'str')  or   # concatenación
+        (t1 == 'list' and t2 == 'list') or   # concatenación de listas
+        '?' in (t1, t2)
+    ),
+    '-':  lambda t1, t2: (t1 in _NUMERICOS and t2 in _NUMERICOS) or '?' in (t1, t2),
+    '/':  lambda t1, t2: (t1 in _NUMERICOS and t2 in _NUMERICOS) or '?' in (t1, t2),
+    '//': lambda t1, t2: (t1 in _NUMERICOS and t2 in _NUMERICOS) or '?' in (t1, t2),
+    '%':  lambda t1, t2: (
+        (t1 in _NUMERICOS and t2 in _NUMERICOS) or
+        t1 == 'str' or '?' in (t1, t2)          # str % args  (formato old-style)
+    ),
+    '*':  lambda t1, t2: (
+        (t1 in _NUMERICOS and t2 in _NUMERICOS)  or
+        (t1 == 'str'  and t2 == 'int')  or       # "abc" * 3
+        (t1 == 'int'  and t2 == 'str')  or       # 3 * "abc"
+        (t1 == 'list' and t2 == 'int')  or       # [1]*3
+        (t1 == 'int'  and t2 == 'list') or
+        '?' in (t1, t2)
+    ),
+    '**': lambda t1, t2: (t1 in _NUMERICOS and t2 in _NUMERICOS) or '?' in (t1, t2),
+}
+
+# Mensaje de error legible para cada op aritmética incompatible
+_MSG_ARIT: dict = {
+    '+':  "no se puede sumar",
+    '-':  "no se puede restar",
+    '/':  "no se puede dividir",
+    '//': "no se puede dividir (entera)",
+    '%':  "no se puede aplicar módulo a",
+    '*':  "no se puede multiplicar",
+    '**': "no se puede elevar a potencia",
+}
+
+# Operadores bit a bit: solo int / bool
+_OPS_BITWISE    = {'|', '&', '^', '<<', '>>'}
+_TIPOS_BITWISE  = {'int', 'bool'}
+
+# Tipos no iterables para 'in' / 'not in'
+_NO_ITERABLES   = {'int', 'float', 'complex', 'bool', 'None', 'type', 'function'}
+
+# Pares incomparables con < > <= >= (== y != sí se permiten entre distintos tipos)
+_INCOMPARABLES  = {
+    ('str', 'int'), ('str', 'float'), ('str', 'bool'),
+    ('int', 'str'), ('float', 'str'), ('bool', 'str'),
+    ('list', 'int'), ('list', 'str'),
+    ('dict', 'int'), ('dict', 'str'),
+    ('None', 'int'), ('None', 'float'), ('None', 'str'),
+    ('int', 'None'), ('float', 'None'), ('str', 'None'),
+}
+
+# Tipos válidos para negación unaria - / +
+_VALIDOS_NEG = {'int', 'float', 'complex', 'bool'}
+
+
 def _tipo_desde_anotacion(nodo: Optional[Nodo]) -> str:
     """Extrae el tipo desde un nodo de anotación de tipo Python."""
     if nodo is None:
@@ -297,17 +344,19 @@ def _tipo_desde_anotacion(nodo: Optional[Nodo]) -> str:
 class Contexto:
     """Contexto de análisis para detectar return/break/continue fuera de lugar."""
     def __init__(self):
-        self.en_funcion   = False
-        self.en_bucle     = False
-        self.en_clase     = False
-        self.nombre_func  = None   # Para mensajes de error útiles
+        self.en_funcion          = False
+        self.en_bucle            = False
+        self.en_clase            = False
+        self.nombre_func         = None   # Para mensajes de error útiles
+        self.tipo_retorno_anot   = '?'    # Tipo anotado de retorno de la función actual
 
     def copia(self) -> 'Contexto':
         c = Contexto()
-        c.en_funcion  = self.en_funcion
-        c.en_bucle    = self.en_bucle
-        c.en_clase    = self.en_clase
-        c.nombre_func = self.nombre_func
+        c.en_funcion        = self.en_funcion
+        c.en_bucle          = self.en_bucle
+        c.en_clase          = self.en_clase
+        c.nombre_func       = self.nombre_func
+        c.tipo_retorno_anot = self.tipo_retorno_anot
         return c
 
 
@@ -364,8 +413,25 @@ class AnalizadorSemantico:
         if etq in ('condición', 'init', 'else', 'elif',
                    'comp_for', 'comp_if', 'comprensión', 'with_item',
                    'par', 'tupla_target',
-                   'slice', 'índice', 'arg*', 'arg**', 'unpack*', 'unpack**'):
+                   'slice', 'arg*', 'arg**', 'unpack*', 'unpack**'):
             self._visitar_hijos(nodo)
+            return '?'
+
+        # Acceso por índice: validar que el índice sea entero para listas/tuplas
+        if etq == 'índice':
+            tipos_hijos = [self._visitar(h) for h in nodo.hijos]
+            # hijos[0] = contenedor, hijos[1] = índice
+            if len(tipos_hijos) >= 2:
+                t_cont  = tipos_hijos[0]
+                t_idx   = tipos_hijos[1]
+                if t_cont in ('list', 'tuple', 'str') and \
+                        t_idx not in ('int', 'bool', '?'):
+                    self._error(
+                        f"índice de tipo '{t_idx}' no válido para '{t_cont}'; "
+                        f"se requiere int", nodo.linea)
+                elif t_cont == 'int' or t_cont == 'float':
+                    self._error(
+                        f"'{t_cont}' no soporta indexación con '[]'", nodo.linea)
             return '?'
 
         # 'iterable' propaga el tipo de su expresión (para inferir tipo en for)
@@ -415,6 +481,12 @@ class AnalizadorSemantico:
 
         # ── if / while ────────────────────────────────────────────────────────
         if etq in ('if', 'while'):
+            # Validar condición literal
+            cond = next((h for h in nodo.hijos if h.etiqueta == 'condición'), None)
+            if cond and cond.hijos:
+                self._validar_condicion(cond.hijos[0])
+            elif cond:
+                self._validar_condicion(cond)
             self._visitar_hijos(nodo)
             return '?'
 
@@ -422,7 +494,17 @@ class AnalizadorSemantico:
         if etq == 'return':
             if not self.ctx.en_funcion:
                 self._error("'return' fuera de función", nodo.linea)
-            self._visitar_hijos(nodo)
+            # Visitar el valor de retorno e inferir su tipo
+            tipo_ret = '?'
+            if nodo.hijos:
+                tipo_ret = self._visitar(nodo.hijos[0])
+            # Validar contra anotación de retorno si se conoce
+            anot = self.ctx.tipo_retorno_anot
+            if (anot != '?' and tipo_ret != '?' and anot != tipo_ret
+                    and not (anot in _NUMERICOS and tipo_ret in _NUMERICOS)):
+                self._error(
+                    f"función '{self.ctx.nombre_func}' tiene anotación de retorno "
+                    f"'{anot}' pero retorna '{tipo_ret}'", nodo.linea)
             return '?'
 
         # ── yield / yield from ────────────────────────────────────────────────
@@ -479,14 +561,13 @@ class AnalizadorSemantico:
         if etq in ('+', '-', '*', '/', '//', '%', '**', '@',
                    '==', '!=', '<', '>', '<=', '>=',
                    'and', 'or', 'is', 'is not', 'in', 'not in',
-                   '|', '&', '^', '<<', '>>', '||', '&&',
-                   'or', 'and') or etq.startswith('unario ') or etq == 'neg':
-            # Visitar hijos y propagar tipo según operador
+                   '|', '&', '^', '<<', '>>', '||', '&&') or \
+                etq.startswith('unario ') or etq == 'neg':
+
             tipos_hijos = [self._visitar(h) for h in nodo.hijos]
             tipo_resultado = _inferir_tipo_operacion(etq, tipos_hijos)
 
-            # Inferencia hacia atrás: si un operando tiene tipo '?' y el otro es
-            # conocido, actualizar el símbolo del operando desconocido en la tabla.
+            # ── Inferencia hacia atrás ────────────────────────────────────────
             if len(nodo.hijos) == 2 and etq in ('+', '-', '*', '/', '//', '%', '**'):
                 t0, t1 = tipos_hijos[0], tipos_hijos[1]
                 h0, h1 = nodo.hijos[0], nodo.hijos[1]
@@ -498,6 +579,9 @@ class AnalizadorSemantico:
                     sim = self.tabla.buscar(h1.etiqueta)
                     if sim and sim.tipo == '?':
                         sim.tipo = t0
+
+            # ── Validaciones de tipo ──────────────────────────────────────────
+            self._validar_operacion(etq, tipos_hijos, nodo)
 
             return tipo_resultado
 
@@ -531,6 +615,108 @@ class AnalizadorSemantico:
     def _visitar_hijos(self, nodo: Nodo):
         for hijo in nodo.hijos:
             self._visitar(hijo)
+
+    # ── Validación de tipos en operaciones ────────────────────────────────────
+
+    def _validar_operacion(self, op: str, tipos: List[str], nodo: Nodo):
+        """
+        Centraliza todas las comprobaciones de compatibilidad de tipos
+        para operadores binarios y unarios.
+        """
+        linea = nodo.linea
+
+        # ── División / módulo por cero literal ────────────────────────────────
+        if op in ('/', '//', '%') and len(nodo.hijos) >= 2:
+            der = nodo.hijos[1]
+            if der.etiqueta in ('0', '0.0', '0j'):
+                self._error(
+                    f"división por cero: el divisor es el literal 0", linea)
+
+        # ── Operadores aritméticos ────────────────────────────────────────────
+        if op in _COMPAT_ARIT and len(tipos) >= 2:
+            t1, t2 = tipos[0], tipos[1]
+            if not _COMPAT_ARIT[op](t1, t2):
+                self._error(
+                    f"tipos incompatibles: {_MSG_ARIT[op]} "
+                    f"'{t1}' y '{t2}'", linea)
+
+        # ── Operadores bit a bit ──────────────────────────────────────────────
+        if op in _OPS_BITWISE and len(tipos) >= 2:
+            t1, t2 = tipos[0], tipos[1]
+            if t1 not in _TIPOS_BITWISE and t1 != '?':
+                self._error(
+                    f"operador '{op}' no soportado para tipo '{t1}' "
+                    f"(se requiere int o bool)", linea)
+            elif t2 not in _TIPOS_BITWISE and t2 != '?':
+                self._error(
+                    f"operador '{op}' no soportado para tipo '{t2}' "
+                    f"(se requiere int o bool)", linea)
+
+        # ── Operadores de comparación de orden: <, >, <=, >= ─────────────────
+        if op in ('<', '>', '<=', '>=') and len(tipos) >= 2:
+            t1, t2 = tipos[0], tipos[1]
+            if (t1, t2) in _INCOMPARABLES:
+                self._error(
+                    f"comparación no válida: '{t1}' {op} '{t2}'", linea)
+
+        # ── Comparación con None usando == / != en lugar de is / is not ───────
+        if op in ('==', '!=') and len(nodo.hijos) >= 2:
+            etqs = {nodo.hijos[0].etiqueta, nodo.hijos[1].etiqueta}
+            if 'None' in etqs:
+                self._advertencia(
+                    f"comparar con None usando '{op}' es incorrecto; "
+                    f"usa 'is' o 'is not'", linea)
+
+        # ── Operador 'in' / 'not in' sobre tipo no iterable ──────────────────
+        if op in ('in', 'not in') and len(tipos) >= 2:
+            t_cont = tipos[1]   # el contenedor es el operando derecho
+            if t_cont in _NO_ITERABLES:
+                self._error(
+                    f"operador '{op}' requiere un iterable, "
+                    f"pero se usó '{t_cont}'", linea)
+
+        # ── Negación unaria sobre tipo no numérico ────────────────────────────
+        if (op in ('unario -', 'unario +', 'neg') or op == '-') and \
+                len(nodo.hijos) == 1 and len(tipos) >= 1:
+            t = tipos[0]
+            if t not in _VALIDOS_NEG and t != '?':
+                self._error(
+                    f"operador unario '-' no se puede aplicar a tipo '{t}'", linea)
+
+        # ── 'not' sobre tipo no booleano → advertencia ────────────────────────
+        if op in ('unario not', 'not') and len(tipos) >= 1:
+            t = tipos[0]
+            if t not in ('bool', '?') and t in ('int', 'float', 'str',
+                                                  'list', 'dict', 'set',
+                                                  'tuple', 'None'):
+                self._advertencia(
+                    f"'not' aplicado a tipo '{t}'; considera usar comparación explícita",
+                    linea)
+
+    # ── Validación de condición literal (siempre verdadera/falsa) ─────────────
+
+    def _validar_condicion(self, nodo_cond: Optional[Nodo]):
+        """Advierte si la condición de un if/while es un literal constante."""
+        if nodo_cond is None:
+            return
+        etq = nodo_cond.etiqueta
+        # Literales directamente como condición
+        if etq in ('True', 'False', 'None', '0', '0.0', '""', "''"):
+            valor = etq
+            siempre = 'falsa' if etq in ('False', 'None', '0', '0.0', '""', "''") else 'verdadera'
+            self._advertencia(
+                f"condición siempre {siempre}: "
+                f"el literal '{valor}' como condición puede ser un error",
+                nodo_cond.linea)
+        # Número > 0 también es siempre verdadero
+        try:
+            n = float(etq)
+            if n != 0:
+                self._advertencia(
+                    f"condición siempre verdadera: literal numérico '{etq}'",
+                    nodo_cond.linea)
+        except (ValueError, AttributeError):
+            pass
 
     def _visitar_identificador(self, nodo: Nodo) -> str:
         nombre = nodo.etiqueta
@@ -608,11 +794,23 @@ class AnalizadorSemantico:
         else:
             self.tabla.declarar(Simbolo(nombre, 'function', 'funcion', nodo.linea, usado=True))
 
+        # ── Capturar anotación de retorno  (def foo() -> int:) ────────────────
+        tipo_retorno_anot = '?'
+        for hijo in nodo.hijos:
+            if hijo.etiqueta.startswith('retorno '):
+                tipo_retorno_anot = hijo.etiqueta[len('retorno '):].strip()
+                break
+            if hijo.etiqueta == '->':
+                if hijo.hijos:
+                    tipo_retorno_anot = _tipo_desde_anotacion(hijo.hijos[0])
+                break
+
         # Nuevo ámbito para el cuerpo
         self.tabla.entrar_ambito()
         ctx_prev = self.ctx.copia()
-        self.ctx.en_funcion  = True
-        self.ctx.nombre_func = nombre
+        self.ctx.en_funcion       = True
+        self.ctx.nombre_func      = nombre
+        self.ctx.tipo_retorno_anot = tipo_retorno_anot
 
         # Registrar parámetros
         for hijo in nodo.hijos:
@@ -766,8 +964,20 @@ class AnalizadorSemantico:
 
         existente = self.tabla.buscar_ambito_actual(nombre)
         if existente:
-            # Reasignación en el mismo ámbito → actualizar tipo si se conoce
-            if tipo != '?' and existente.tipo != tipo:
+            # Reasignación en el mismo ámbito → advertir si cambia el tipo
+            if (tipo != '?' and existente.tipo != '?'
+                    and existente.tipo != tipo
+                    and existente.categoria == 'variable'):
+                # Tipos numéricos entre sí (int→float o float→int) son advertencia leve
+                if existente.tipo in _NUMERICOS and tipo in _NUMERICOS:
+                    self._advertencia(
+                        f"'{nombre}' cambia de tipo '{existente.tipo}' a '{tipo}'",
+                        linea)
+                else:
+                    self._error(
+                        f"'{nombre}' fue declarada como '{existente.tipo}' "
+                        f"y se reasigna con tipo '{tipo}'", linea)
+            if tipo != '?':
                 existente.tipo = tipo
         else:
             # Nueva variable
@@ -867,6 +1077,14 @@ class AnalizadorSemantico:
                 )
             else:
                 self.tabla.marcar_usado(nombre_base)
+                # ── Llamada a no-función ──────────────────────────────────────
+                tipos_no_llamables = {'int', 'float', 'str', 'bool', 'list',
+                                      'dict', 'set', 'tuple', 'None'}
+                if (sim.tipo in tipos_no_llamables
+                        and sim.categoria == 'variable'):
+                    self._error(
+                        f"'{nombre_base}' es de tipo '{sim.tipo}' y no es callable; "
+                        f"no se puede llamar como función", nodo.linea)
 
         # Visitar argumentos
         self._visitar_hijos(nodo)
